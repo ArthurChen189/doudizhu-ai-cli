@@ -1,0 +1,164 @@
+# doudizhu-ai
+
+A self-contained, CPU-optimized **Classic Dou Dizhu (欢乐斗地主)** AI engine and Agent-friendly JSON CLI combining:
+
+- **DouZero_ResNet** (AlphaDou ResNet value prior & Top-$K$ action ranking)
+- **DouZero-ADP** (fast LSTM+MLP rollout policy for multi-core PIMC search)
+- **SLModel (`Net2`)** (17-card bidding hand strength evaluator)
+- **C++17 Exact Endgame Alpha-Beta Solver** (`libendgame.so` on Linux / `libendgame.dylib` on macOS)
+- **Constraint-Filtered PIMC Test-Time Search** (play, Classic/Score bidding, and 1x/2x/4x doubling under a configurable time budget)
+
+All pretrained checkpoints (~67 MB) are bundled locally under `weights/` (`resnet/`, `adp/`, `sl/`), making the directory portable across **Linux** and **macOS (Apple Silicon arm64 & Intel)**.
+
+---
+
+## Quick Setup
+
+### Linux
+```bash
+cd doudizhu-ai
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python \
+  --extra-index-url https://download.pytorch.org/whl/cpu \
+  --index-strategy unsafe-best-match torch numpy pytest
+uv pip install --python .venv/bin/python --no-build-isolation --no-deps -e .
+make -C cpp
+```
+
+### macOS (Apple Silicon M1/M2/M3/M4 & Intel)
+Requires Xcode Command Line Tools (`xcode-select --install`) and Python 3.10–3.12 (e.g. via `uv` or Homebrew):
+
+```bash
+cd doudizhu-ai
+# 1. Create virtualenv and install standard macOS PyTorch + numpy + pytest
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python torch numpy pytest
+uv pip install --python .venv/bin/python --no-build-isolation --no-deps -e .
+
+# 2. Build the native macOS C++17 endgame solver (produces cpp/libendgame.dylib)
+make -C cpp
+
+# 3. Verify everything passes
+.venv/bin/pytest -q
+./bin/doudizhu-ai legal --json '{"hand":"34567","last_move":""}'
+```
+
+> **Note:** On Apple Silicon, standard PyPI `torch` includes native arm64 CPU kernels. `doudizhu-ai` automatically pins single-threaded BLAS/OpenMP (`OMP_NUM_THREADS=1`, `VECLIB_MAXIMUM_THREADS=1`, `torch.set_num_threads(1)`) so multi-core PIMC and C++ alpha-beta search scale cleanly without thread oversubscription.
+
+---
+
+## Card Notation
+
+`doudizhu-ai` accepts flexible card formats on input and outputs canonical tokens on `stdout`:
+
+| Rank | Canonical Token | Compact Char | DouZero Int Code |
+|---|---|---|---|
+| 3..9 | `"3"`..`"9"` | `3`..`9` | `3`..`9` |
+| 10 | `"10"` | `T` | `10` |
+| J / Q / K / A | `"J"`, `"Q"`, `"K"`, `"A"` | `J`, `Q`, `K`, `A` | `11`, `12`, `13`, `14` |
+| 2 | `"2"` | `2` | `17` |
+| Black (Small) Joker | `"BJ"` | `X` | `20` |
+| Red (Big) Joker | `"RJ"` | `D` | `30` |
+| Pass | `[]` | `""` / `"pass"` | `[]` |
+
+Accepted input examples: `"34567"`, `"10 J Q K A 2 BJ RJ"`, `"TJQKA2XD"`, `["3", "A", "BJ"]`, or `[3, 14, 20]`.
+
+---
+
+## CLI Usage
+
+All commands output **clean JSON on `stdout`** and send logs/errors strictly to `stderr`. Input can be provided via `--json '...'`, `--input file.json`, or `stdin`.
+
+### 1. List legal moves (`legal`)
+```bash
+./bin/doudizhu-ai legal --json '{"hand": "333445678", "last_move": ""}'
+```
+
+### 2. Choose the best move (`play`)
+```bash
+# 10-second test-time search (PIMC + exact C++ endgame solver)
+./bin/doudizhu-ai play --budget 10.0 --workers 4 --top-k 6 --json '{
+  "position": "landlord",
+  "hand": "33445566778899TTJJ22",
+  "three_landlord_cards": "JJ2",
+  "action_seq": []
+}'
+
+# Instant ~5 ms ResNet prior only
+./bin/doudizhu-ai play --mode fast --budget 0 --json '{
+  "position": "landlord",
+  "hand": "33445566778899TTJJ22",
+  "three_landlord_cards": "JJ2"
+}'
+```
+
+### 3. Bidding (`bid`) — Classic Mode & Score Mode
+```bash
+# Classic Mode (欢乐斗地主叫/抢地主: call / rob / pass)
+./bin/doudizhu-ai bid --rule classic --budget 5.0 --json '{
+  "hand": "BJRJ2222AAAAKKKQQJJ",
+  "position": "first",
+  "bid_history": []
+}'
+
+# Score Mode (叫分制: 0 / 1 / 2 / 3)
+./bin/doudizhu-ai bid --rule score --budget 5.0 --json '{
+  "hand": "BJRJ2222AAAAKKKQQJJ",
+  "position": "first",
+  "bid_history": []
+}'
+```
+
+### 4. Doubling (`double`) — 1x / 2x / 4x
+```bash
+./bin/doudizhu-ai double --budget 5.0 --json '{
+  "position": "landlord",
+  "hand": "BJRJ2222AAAAKKKQQJJ345",
+  "three_landlord_cards": "345"
+}'
+```
+
+### 5. Persistent NDJSON Server (`serve-stdio`)
+Recommended for AI agents to eliminate PyTorch cold-start overhead across turns:
+
+```bash
+./bin/doudizhu-ai serve-stdio --preload
+```
+
+Send one JSON request per line on `stdin`:
+```json
+{"id": 1, "cmd": "ping", "params": {}}
+{"id": 2, "cmd": "legal", "params": {"hand": "34567", "last_move": ""}}
+{"id": 3, "cmd": "play", "params": {"position": "landlord", "hand": "33445566778899TTJJ22", "three_landlord_cards": "JJ2", "budget": 5.0}}
+{"id": 4, "cmd": "bid", "params": {"hand": "BJRJ2222AAAAKKKQQJJ", "rule": "classic", "budget": 3.0}}
+{"id": 5, "cmd": "double", "params": {"position": "landlord", "hand": "BJRJ2222AAAAKKKQQJJ345", "three_landlord_cards": "345", "budget": 3.0}}
+{"id": 6, "cmd": "quit", "params": {}}
+```
+
+Each line returns:
+```json
+{"id": 1, "ok": true, "result": {"status": "pong"}}
+```
+
+### 6. Local Self-Play (`selfplay`)
+```bash
+./bin/doudizhu-ai selfplay --games 10 --budget 0 --seed 42
+```
+
+---
+
+## Configuration (Environment Variables)
+
+By default, weights load from `./weights/{resnet,adp,sl}`. You can override paths via:
+
+- `DOUDIZHU_RESNET_DIR` — directory containing `{landlord,landlord_down,landlord_up}.ckpt`
+- `DOUDIZHU_ADP_DIR` — directory containing `{landlord,landlord_down,landlord_up}.ckpt`
+- `DOUDIZHU_BID_SL_PATH` — path to `bid_weights_new.pkl`
+
+---
+
+## Running Tests
+
+```bash
+.venv/bin/pytest -v
+```

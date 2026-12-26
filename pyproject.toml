@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "doudizhu-ai"
+version = "0.1.0"
+description = "Classic Dou Dizhu (欢乐斗地主) Test-Time Search AI Engine and Agent CLI"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "torch>=2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+]
+
+[project.scripts]
+doudizhu-ai = "doudizhu_ai.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["doudizhu_ai*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
