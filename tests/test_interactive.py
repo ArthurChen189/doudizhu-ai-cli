@@ -1,0 +1,276 @@
+"""Unit and subprocess tests for stateful `doudizhu-ai interactive` mode."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from doudizhu_ai.cards import classify_move, format_cards, format_compact, legal_actions, parse_cards
+from doudizhu_ai.models import ModelRegistry
+from doudizhu_ai.session import (
+    InteractiveSession,
+    is_move_legal_against,
+    parse_move_token,
+    parse_position,
+)
+from doudizhu_ai.state import GameState
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BIN_PATH = REPO_ROOT / "bin" / "doudizhu-ai"
+
+
+def _deterministic_play_fn(
+    state: GameState,
+    registry: ModelRegistry,
+    budget_sec: float = 0.0,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Fast deterministic mock play function picking the first non-pass (or pass) legal move."""
+    actions = legal_actions(state.hand, state.last_move)
+    assert actions, "Expected at least one legal action"
+    non_pass = [a for a in actions if a]
+    # Pick smallest non-pass move if available, otherwise pass
+    chosen = sorted(non_pass, key=lambda m: (len(m), m))[0] if non_pass else []
+    combo, _ = classify_move(chosen)
+    return {
+        "best_action": {
+            "cards": list(chosen),
+            "cards_str": format_cards(chosen),
+            "compact": format_compact(chosen),
+            "combo_type": combo,
+            "is_pass": len(chosen) == 0,
+        },
+        "strategy_used": f"mock_b{budget_sec:g}",
+        "candidates": [
+            {
+                "cards": list(chosen),
+                "compact": format_compact(chosen),
+                "combo_type": combo,
+                "base_score": 0.1,
+                "search_adp": 0.5,
+                "search_wp": 0.6,
+                "rollouts": 10,
+                "exact_solved": 0,
+            }
+        ],
+        "stats": {
+            "elapsed_ms": 1.2,
+            "simulations_run": 10,
+            "worlds_evaluated": 5,
+            "nodes_searched": 0,
+        },
+    }
+
+
+def _mock_bid_fn(hand17: list[int], rule_mode: str, **kwargs: Any) -> dict[str, Any]:
+    return {
+        "best_action": "call" if rule_mode == "classic" else 3,
+        "strategy_used": "mock_bid",
+        "sl_score": 0.85,
+        "stats": {"elapsed_ms": 2.0, "worlds_evaluated": 12},
+    }
+
+
+def _mock_double_fn(state: GameState, **kwargs: Any) -> dict[str, Any]:
+    return {
+        "best_action": "super_double",
+        "multiplier": 4,
+        "strategy_used": "mock_double",
+        "stats": {"elapsed_ms": 2.0, "worlds_evaluated": 12},
+    }
+
+
+def _make_session(**kwargs: Any) -> InteractiveSession:
+    return InteractiveSession(
+        registry=ModelRegistry(),
+        budget=0.5,
+        play_fn=_deterministic_play_fn,
+        bid_fn=_mock_bid_fn,
+        double_fn=_mock_double_fn,
+        **kwargs,
+    )
+
+
+def test_parse_helpers_and_legality():
+    assert parse_position("landlord") == "landlord"
+    assert parse_position("l") == "landlord"
+    assert parse_position("down") == "landlord_down"
+    assert parse_position("up") == "landlord_up"
+    assert parse_position("地主") == "landlord"
+
+    for tok in ("pass", "p", "-", ".", "0", "过", "不要"):
+        assert parse_move_token(tok) == []
+    assert parse_move_token("1010") == [10, 10]
+    assert parse_move_token("TT") == [10, 10]
+    assert parse_move_token("XD") == [20, 30]
+    assert parse_move_token("BJRJ") == [20, 30]
+
+    assert is_move_legal_against([], [])[0] is False  # cannot pass on free lead
+    assert is_move_legal_against([], [3])[0] is True
+    assert is_move_legal_against([4], [3])[0] is True
+    assert is_move_legal_against([3], [4])[0] is False
+    assert is_move_legal_against([5, 5], [4, 4])[0] is True
+    assert is_move_legal_against([5, 5], [4])[0] is False
+    assert is_move_legal_against([4, 4, 4, 4], [17, 17])[0] is True
+    assert is_move_legal_against([20, 30], [17, 17, 17, 17])[0] is True
+
+
+def test_landlord_full_turn_cycle_and_undo():
+    sess = _make_session()
+    # 20-card landlord hand
+    lines, done = sess.handle_line("new landlord 33445566778899TTJJ22 JJ2")
+    assert not done
+    assert lines == ["PLAY 3"]  # mock picks smallest single (3)
+    assert sess._state is not None
+    assert sess._state.cards_left == {"landlord": 19, "landlord_down": 17, "landlord_up": 17}
+
+    # Other two players: down passes, up plays 5 -> landlord responds with 4? No, beats 5 -> plays 6!
+    lines, _ = sess.handle_line("pass 5")
+    assert lines == ["PLAY 6"]
+    assert sess._state.cards_left == {"landlord": 18, "landlord_down": 17, "landlord_up": 16}
+
+    # Undo reverts the entire round (both opponent moves and our PLAY 6)
+    lines, _ = sess.handle_line("undo")
+    assert lines[0].startswith("OK undo 1")
+    assert sess._state.cards_left == {"landlord": 19, "landlord_down": 17, "landlord_up": 17}
+    assert len(sess._state.action_seq) == 1
+
+    # Re-apply: both pass -> landlord leads freely again with 3
+    lines, _ = sess.handle_line("p -")
+    assert lines == ["PLAY 3"]
+    assert sess._state.cards_left == {"landlord": 18, "landlord_down": 17, "landlord_up": 17}
+
+
+def test_farmer_down_and_up_opening_turns():
+    # As landlord_down: wait for 1 opening move (landlord)
+    sess_d = _make_session()
+    lines, _ = sess_d.handle_line("new down 3456789TJQKA222XD 345")
+    assert lines == ["OK down (17 cards) | waiting: landlord"]
+
+    # Landlord leads 33 -> down can't beat pair 33 with singles, only with 22
+    lines, _ = sess_d.handle_line("33")
+    assert lines == ["PLAY 22"]
+    assert sess_d._state is not None
+    assert sess_d._state.cards_left == {"landlord": 18, "landlord_down": 15, "landlord_up": 17}
+
+    # As landlord_up: wait for 2 opening moves (landlord, down)
+    sess_u = _make_session()
+    lines, _ = sess_u.handle_line("new up 3456789TJQKA222XD")
+    assert lines == ["OK up (17 cards) | waiting: landlord down"]
+
+    # Step-by-step single move input also works!
+    lines, _ = sess_u.handle_line("3")
+    assert lines == ["WAIT down"]
+    lines, _ = sess_u.handle_line("pass")
+    assert lines == ["PLAY 4"]
+    assert sess_u._state is not None
+    assert sess_u._state.cards_left == {"landlord": 19, "landlord_down": 17, "landlord_up": 16}
+
+
+def test_atomic_error_rejection_prevents_state_corruption():
+    sess = _make_session()
+    sess.handle_line("new landlord 33445566778899TTJJ22 JJ2")
+    assert sess._state is not None
+    snap_before = (dict(sess._state.cards_left), list(sess._state.action_seq))
+
+    # 1) Non-beating move (down tries to beat 3 with 3) -> rejected atomically
+    lines, _ = sess.handle_line("3 pass")
+    assert lines[0].startswith("ERR")
+    assert (dict(sess._state.cards_left), list(sess._state.action_seq)) == snap_before
+
+    # 2) Deck overflow (landlord already holds two 2s; down cannot play three 2s)
+    lines, _ = sess.handle_line("2222 pass")
+    assert lines[0].startswith("ERR")
+    assert "not available in unseen deck" in lines[0]
+    assert (dict(sess._state.cards_left), list(sess._state.action_seq)) == snap_before
+
+    # 3) Leading pass rejected (if down passes on free lead)
+    sess_d = _make_session()
+    sess_d.handle_line("new down 3456789TJQKA222XD")
+    lines, _ = sess_d.handle_line("pass")
+    assert lines[0].startswith("ERR")
+    assert "cannot pass when leading freely" in lines[0]
+
+
+def test_me_override_rethink_sync_status_bid_double_reset():
+    sess = _make_session(verbose=True)
+    # Bid & double before starting a game
+    lines, _ = sess.handle_line("bid classic BJRJ2222AAAAKKKQQJJ first")
+    assert lines[0] == "BID CALL"
+    assert lines[1].startswith("# mock_bid")
+
+    lines, _ = sess.handle_line("double landlord BJRJ2222AAAAKKKQQJJ345 345")
+    assert lines[0] == "DOUBLE 4X"
+
+    # Start game with --wait so we can manually choose opening or inspect
+    lines, _ = sess.handle_line("new landlord 33445566778899TTJJ22 JJ2 --wait")
+    assert lines[0].startswith("OK landlord (20 cards)")
+
+    lines, _ = sess.handle_line("go 2.5")
+    assert lines[0] == "PLAY 3"
+    assert "mock_b2.5" in lines[1]
+
+    # Override our opening play from 3 to 33
+    lines, _ = sess.handle_line("me 33")
+    assert lines == ["OK me PLAY 33"]
+    assert sess._state is not None
+    assert sess._state.cards_left["landlord"] == 18
+
+    # Rethink with 4.0s budget rewinds our `33` and recomputes
+    lines, _ = sess.handle_line("rethink 4.0")
+    assert lines[0] == "PLAY 3"
+    assert "mock_b4" in lines[1]
+
+    # Status shows POS, LEFT, UNSEEN
+    lines, _ = sess.handle_line("status")
+    assert len(lines) == 3
+    assert "POS: landlord" in lines[0]
+    assert "LEFT: L=19 D=17 U=17" in lines[1]
+    assert "UNSEEN(34):" in lines[2]
+
+    # Sync emergency hand & count correction
+    lines, _ = sess.handle_line("sync 445566 D=10 U=12")
+    assert lines[0].startswith("OK sync | L=6 D=10 U=12 | HAND(6): 445566")
+
+    # Budget / verbose / reset
+    assert sess.handle_line("budget 0.5")[0] == ["OK budget=0.5s"]
+    assert sess.handle_line("verbose off")[0] == ["OK verbose=off"]
+    assert sess.handle_line("reset")[0] == ["OK reset"]
+    assert not sess.active
+
+
+def test_real_subprocess_interactive_end_to_end():
+    """End-to-end subprocess test against real DouZero_ResNet weights (`--budget 0`)."""
+    script = "\n".join(
+        [
+            "bid classic BJRJ2222AAAAKKKQQJJ first",
+            "new landlord 33445566778899TTJJ22 JJ2",
+            "pass pass",
+            "status",
+            "undo",
+            "quit",
+        ]
+    ) + "\n"
+
+    proc = subprocess.run(
+        [str(BIN_PATH), "interactive", "--budget", "0", "--no-preload"],
+        input=script,
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r}\nstdout={proc.stdout!r}"
+    out_lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    assert out_lines[0].startswith("READY budget=0s")
+    assert out_lines[1].startswith("BID ")
+    assert out_lines[2].startswith("PLAY ")
+    assert out_lines[3].startswith("PLAY ")
+    assert any(ln.startswith("POS: landlord") for ln in out_lines)
+    assert any(ln.startswith("UNSEEN(") for ln in out_lines)
+    assert any(ln.startswith("OK undo 1") for ln in out_lines)
+    assert out_lines[-1] == "BYE"

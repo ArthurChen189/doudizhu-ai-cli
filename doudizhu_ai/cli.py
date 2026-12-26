@@ -650,6 +650,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve = sub.add_parser("serve-stdio", help="Persistent NDJSON server over stdin/stdout")
     p_serve.add_argument("--preload", action="store_true", help="Preload all models at startup")
 
+    # interactive
+    p_inter = sub.add_parser(
+        "interactive",
+        help="Stateful concise REPL for vision/GUI agents and human terminal play",
+    )
+    p_inter.add_argument(
+        "--budget",
+        type=float,
+        default=1.0,
+        help="Per-move search budget in seconds (default: 1.0s for snappy interactive play)",
+    )
+    p_inter.add_argument("--mode", choices=["auto", "fast", "search"], default="auto")
+    p_inter.add_argument("--top-k", type=int, default=6, help="Top-K ResNet candidates to search")
+    p_inter.add_argument("--workers", type=int, default=4, help="Parallel worker count")
+    p_inter.add_argument("--rollout-policy", choices=["adp", "resnet"], default="adp")
+    p_inter.add_argument("--verbose", action="store_true", help="Show extra strategy/telemetry line")
+    p_inter.add_argument(
+        "--card-format",
+        choices=["compact", "spaced"],
+        default="compact",
+        help="Output card format in PLAY lines (default: compact, e.g. 'PLAY 667788')",
+    )
+    p_inter.add_argument(
+        "--no-preload",
+        action="store_true",
+        help="Skip preloading models at startup (lazy-load on first query)",
+    )
+    p_inter.add_argument(
+        "--no-prompt",
+        action="store_true",
+        help="Disable '> ' interactive prompt even on a TTY",
+    )
+    p_inter.add_argument("--seed", type=int, default=None)
+
     # selfplay
     p_sp = sub.add_parser("selfplay", help="Run local self-play games and print summary JSON")
     p_sp.add_argument("--games", type=int, default=5, help="Number of games to simulate")
@@ -672,6 +706,27 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "serve-stdio":
             return _serve_stdio(registry, preload=args.preload)
+
+        if args.command == "interactive":
+            from doudizhu_ai.session import InteractiveSession, run_interactive_repl
+
+            session = InteractiveSession(
+                registry=registry,
+                budget=args.budget,
+                workers=args.workers,
+                top_k=args.top_k,
+                mode=args.mode,
+                rollout_policy=args.rollout_policy,
+                verbose=args.verbose,
+                card_format=args.card_format,
+                seed=args.seed,
+            )
+            show_prompt = False if args.no_prompt else None
+            return run_interactive_repl(
+                session,
+                show_prompt=show_prompt,
+                preload=not args.no_preload,
+            )
 
         if args.command == "legal":
             payload = _load_json_payload(args)

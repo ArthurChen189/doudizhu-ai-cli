@@ -1,0 +1,997 @@
+"""Stateful interactive REPL session for vision/GUI agents (e.g. Skydive) and humans.
+
+Maintains full Classic Dou Dizhu game state (hand, played cards, card counts,
+action sequence, bombs, spring/anti-spring flags, and undo history) so the caller
+only enters the other two players' latest moves each turn and receives a crisp
+single-line action (e.g. ``PLAY 667788`` or ``PASS``).
+"""
+
+from __future__ import annotations
+
+import collections
+import copy
+import sys
+from dataclasses import dataclass, field
+from typing import Any, Callable, TextIO
+
+from doudizhu_ai.cards import (
+    CARD_TO_STR,
+    FULL_DECK_COUNTS,
+    TYPE_15_WRONG,
+    classify_move,
+    compute_unseen_cards,
+    format_cards,
+    format_compact,
+    get_move_type,
+    is_bomb_or_rocket,
+    legal_actions,
+    parse_cards,
+)
+from doudizhu_ai.models import ModelRegistry
+from doudizhu_ai.state import (
+    INITIAL_HAND_SIZES,
+    NEXT_POS,
+    POSITIONS,
+    GameState,
+    _infer_last_move,
+    classic_terminal_score,
+)
+
+PASS_TOKENS: frozenset[str] = frozenset(
+    {"pass", "p", "-", ".", "0", "none", "过", "不要", "不出", "要不起"}
+)
+
+POSITION_ALIASES: dict[str, str] = {
+    "landlord": "landlord",
+    "l": "landlord",
+    "dz": "landlord",
+    "地主": "landlord",
+    "landlord_down": "landlord_down",
+    "down": "landlord_down",
+    "d": "landlord_down",
+    "ld": "landlord_down",
+    "下家": "landlord_down",
+    "农民下家": "landlord_down",
+    "landlord_up": "landlord_up",
+    "up": "landlord_up",
+    "u": "landlord_up",
+    "lu": "landlord_up",
+    "上家": "landlord_up",
+    "农民上家": "landlord_up",
+}
+
+SHORT_POS: dict[str, str] = {
+    "landlord": "L",
+    "landlord_down": "D",
+    "landlord_up": "U",
+}
+
+SHORT_POS_NAME: dict[str, str] = {
+    "landlord": "landlord",
+    "landlord_down": "down",
+    "landlord_up": "up",
+}
+
+BID_SEAT_ALIASES: dict[str, str] = {
+    "first": "first",
+    "1": "first",
+    "1st": "first",
+    "second": "second",
+    "2": "second",
+    "2nd": "second",
+    "third": "third",
+    "3": "third",
+    "3rd": "third",
+}
+
+BID_ACTION_MAP: dict[str, str] = {
+    "call": "CALL",
+    "rob": "ROB",
+    "pass": "PASS",
+    "0": "0",
+    "1": "1",
+    "2": "2",
+    "3": "3",
+}
+
+DOUBLE_ACTION_MAP: dict[str, str] = {
+    "no_double": "NO",
+    "double": "2X",
+    "super_double": "4X",
+}
+
+
+def parse_position(token: str) -> str:
+    key = token.strip().lower()
+    if key in POSITION_ALIASES:
+        return POSITION_ALIASES[key]
+    raise ValueError(
+        f"Unknown position {token!r}. Use landlord (l), down (d), or up (u)."
+    )
+
+
+def parse_move_token(token: str) -> list[int]:
+    """Parse a single move token (compact cards or pass alias) into sorted int codes."""
+    raw = token.strip()
+    if not raw or raw.lower() in PASS_TOKENS:
+        return []
+    return parse_cards(raw)
+
+
+def format_play_line(cards: list[int], card_format: str = "compact") -> str:
+    """Format a move as a single crisp output line ('PASS' or 'PLAY <cards>')."""
+    if not cards:
+        return "PASS"
+    if card_format == "spaced":
+        return "PLAY " + " ".join(format_cards(cards))
+    return "PLAY " + format_compact(cards)
+
+
+def is_move_legal_against(move: list[int], rival_move: list[int]) -> tuple[bool, str]:
+    """Check whether `move` is legally playable against `rival_move`."""
+    sorted_move = sorted(move)
+    sorted_rival = sorted(rival_move)
+    if not sorted_move:
+        if not sorted_rival:
+            return False, "cannot pass when leading freely (did you miss a pass?)"
+        return True, ""
+
+    mtype = get_move_type(sorted_move)["type"]
+    if mtype == TYPE_15_WRONG:
+        return False, f"invalid card combination {format_compact(sorted_move)!r}"
+
+    if not sorted_rival:
+        return True, ""
+
+    # Exact 14-type check: `sorted_move` beats `sorted_rival` iff it appears in legal_actions(sorted_move, sorted_rival).
+    valid_moves = legal_actions(sorted_move, sorted_rival)
+    if sorted_move not in valid_moves:
+        return (
+            False,
+            f"{format_compact(sorted_move)} does not beat {format_compact(sorted_rival)}",
+        )
+    return True, ""
+
+
+def _remove_cards(hand: list[int], move: list[int]) -> list[int]:
+    """Remove `move` multiset from `hand`; raises ValueError if any card is missing."""
+    rem = collections.Counter(hand)
+    for c in move:
+        if rem[c] <= 0:
+            raise ValueError(
+                f"card {CARD_TO_STR.get(c, str(c))} not in hand ({format_compact(hand)})"
+            )
+        rem[c] -= 1
+    out: list[int] = []
+    for c in sorted(rem):
+        out.extend([c] * rem[c])
+    return out
+
+
+@dataclass
+class _SessionSnapshot:
+    my_pos: str
+    hand: list[int]
+    three_landlord_cards: list[int]
+    played_cards: dict[str, list[int]]
+    action_seq: list[tuple[str, list[int]]]
+    cards_left: dict[str, int]
+    current_turn: str
+    bomb_count: int
+    base_score: int
+    multipliers: dict[str, int]
+    max_multiplier: int | None
+    landlord_moves_count: int
+    peasant_moves_count: int
+    game_over: bool
+    winner: str | None
+    last_ai_result: dict[str, Any] | None
+
+
+class InteractiveSession:
+    """Stateful Dou Dizhu session supporting concise turn-by-turn terminal play."""
+
+    def __init__(
+        self,
+        registry: ModelRegistry,
+        *,
+        budget: float = 1.0,
+        workers: int = 4,
+        top_k: int = 6,
+        mode: str = "auto",
+        rollout_policy: str = "adp",
+        verbose: bool = False,
+        card_format: str = "compact",
+        seed: int | None = None,
+        play_fn: Callable[..., dict[str, Any]] | None = None,
+        bid_fn: Callable[..., dict[str, Any]] | None = None,
+        double_fn: Callable[..., dict[str, Any]] | None = None,
+    ) -> None:
+        self.registry = registry
+        self.budget = float(budget)
+        self.workers = int(workers)
+        self.top_k = int(top_k)
+        self.mode = str(mode)
+        self.rollout_policy = str(rollout_policy)
+        self.verbose = bool(verbose)
+        self.card_format = str(card_format)
+        self.seed = seed
+        self._play_fn = play_fn
+        self._bid_fn = bid_fn
+        self._double_fn = double_fn
+
+        self._active: bool = False
+        self._state: _SessionSnapshot | None = None
+        self._history: list[_SessionSnapshot] = []
+
+    # ------------------------------------------------------------------
+    # State helpers
+    # ------------------------------------------------------------------
+    @property
+    def active(self) -> bool:
+        return self._active and self._state is not None
+
+    def _push_history(self) -> None:
+        if self._state is not None:
+            self._history.append(copy.deepcopy(self._state))
+
+    def _current_rival_move(self, snap: _SessionSnapshot) -> tuple[list[int], str | None]:
+        return _infer_last_move(snap.action_seq, snap.current_turn)
+
+    def _build_game_state(self, snap: _SessionSnapshot) -> GameState:
+        last_move, last_move_pos = _infer_last_move(snap.action_seq, snap.my_pos)
+        return GameState(
+            position=snap.my_pos,
+            hand=list(snap.hand),
+            three_landlord_cards=list(snap.three_landlord_cards),
+            played_cards={p: list(snap.played_cards[p]) for p in POSITIONS},
+            action_seq=[(p, list(a)) for p, a in snap.action_seq],
+            cards_left=dict(snap.cards_left),
+            last_move=last_move,
+            last_move_pos=last_move_pos,
+            bomb_count=snap.bomb_count,
+            base_score=snap.base_score,
+            multipliers=dict(snap.multipliers),
+            bid_history=[],
+            max_multiplier=snap.max_multiplier,
+            landlord_moves_count=snap.landlord_moves_count,
+            peasant_moves_count=snap.peasant_moves_count,
+        )
+
+    def _seats_until_my_turn(self, snap: _SessionSnapshot) -> list[str]:
+        seats: list[str] = []
+        pos = snap.current_turn
+        while pos != snap.my_pos:
+            seats.append(pos)
+            pos = NEXT_POS[pos]
+            if len(seats) >= 3:
+                break
+        return seats
+
+    def _apply_move_to_snap(self, snap: _SessionSnapshot, pos: str, move: list[int]) -> None:
+        """Validate and apply a single move for `pos` onto `snap` in place."""
+        if snap.game_over:
+            raise ValueError(f"Game is already over ({snap.winner} won). Use 'new' or 'undo'.")
+        if pos != snap.current_turn:
+            raise ValueError(
+                f"Expected move for {SHORT_POS_NAME[snap.current_turn]}, not {SHORT_POS_NAME[pos]}"
+            )
+
+        sorted_move = sorted(move)
+        rival_move, _ = self._current_rival_move(snap)
+        ok, reason = is_move_legal_against(sorted_move, rival_move)
+        if not ok:
+            raise ValueError(f"[{SHORT_POS_NAME[pos]}] {reason}")
+
+        if pos == snap.my_pos:
+            if sorted_move:
+                snap.hand = _remove_cards(snap.hand, sorted_move)
+                snap.cards_left[pos] = len(snap.hand)
+        else:
+            if len(sorted_move) > snap.cards_left[pos]:
+                raise ValueError(
+                    f"[{SHORT_POS_NAME[pos]}] played {len(sorted_move)} cards "
+                    f"but only has {snap.cards_left[pos]} left"
+                )
+            if sorted_move:
+                # Verify opponent's played cards exist in the remaining unseen card pool.
+                unseen_counts = collections.Counter(
+                    compute_unseen_cards(snap.hand, snap.played_cards)
+                )
+                for c in sorted_move:
+                    if unseen_counts[c] <= 0:
+                        raise ValueError(
+                            f"[{SHORT_POS_NAME[pos]}] card {CARD_TO_STR[c]} is not available "
+                            f"in unseen deck (deck overflow / misread)"
+                        )
+                    unseen_counts[c] -= 1
+                snap.cards_left[pos] -= len(sorted_move)
+
+        if sorted_move:
+            snap.played_cards[pos].extend(sorted_move)
+            if is_bomb_or_rocket(sorted_move):
+                snap.bomb_count += 1
+            if pos == "landlord":
+                snap.landlord_moves_count += 1
+            else:
+                snap.peasant_moves_count += 1
+
+        snap.action_seq.append((pos, sorted_move))
+
+        # Check terminal
+        if snap.cards_left[pos] == 0:
+            snap.game_over = True
+            snap.winner = "landlord" if pos == "landlord" else "peasants"
+        else:
+            snap.current_turn = NEXT_POS[pos]
+
+    def _run_ai_play(self, snap: _SessionSnapshot, budget_override: float | None = None) -> dict[str, Any]:
+        state = self._build_game_state(snap)
+        budget = self.budget if budget_override is None else float(budget_override)
+        if self._play_fn is not None:
+            return self._play_fn(
+                state=state,
+                registry=self.registry,
+                budget_sec=budget,
+                top_k=self.top_k,
+                workers=self.workers,
+                mode=self.mode,
+                rollout_policy=self.rollout_policy,
+                seed=self.seed,
+            )
+        from doudizhu_ai.search import search_play
+
+        return search_play(
+            state=state,
+            registry=self.registry,
+            budget_sec=budget,
+            top_k=self.top_k,
+            workers=self.workers,
+            mode=self.mode,
+            rollout_policy=self.rollout_policy,
+            seed=self.seed,
+        )
+
+    def _run_ai_bid(
+        self,
+        hand17: list[int],
+        seat: str,
+        bid_history: list[dict[str, Any]],
+        rule_mode: str,
+        budget_override: float | None = None,
+    ) -> dict[str, Any]:
+        budget = self.budget if budget_override is None else float(budget_override)
+        if self._bid_fn is not None:
+            return self._bid_fn(
+                hand17=hand17,
+                position=seat,
+                bid_history=bid_history,
+                rule_mode=rule_mode,
+                registry=self.registry,
+                budget_sec=budget,
+                workers=self.workers,
+                seed=self.seed,
+            )
+        from doudizhu_ai.search import search_bid
+
+        return search_bid(
+            hand17=hand17,
+            position=seat,
+            bid_history=bid_history,
+            rule_mode=rule_mode,
+            registry=self.registry,
+            budget_sec=budget,
+            workers=self.workers,
+            seed=self.seed,
+        )
+
+    def _run_ai_double(self, state: GameState, budget_override: float | None = None) -> dict[str, Any]:
+        budget = self.budget if budget_override is None else float(budget_override)
+        if self._double_fn is not None:
+            return self._double_fn(
+                state=state,
+                registry=self.registry,
+                budget_sec=budget,
+                workers=self.workers,
+                seed=self.seed,
+            )
+        from doudizhu_ai.search import search_double
+
+        return search_double(
+            state=state,
+            registry=self.registry,
+            budget_sec=budget,
+            workers=self.workers,
+            seed=self.seed,
+        )
+
+    def _format_verbose_play(self, result: dict[str, Any]) -> str:
+        strat = result.get("strategy_used", "?")
+        stats = result.get("stats", {}) or {}
+        ms = stats.get("elapsed_ms", 0.0)
+        sims = stats.get("simulations_run", 0)
+        worlds = stats.get("worlds_evaluated", 0)
+        nodes = stats.get("nodes_searched", 0)
+        cands = result.get("candidates", []) or []
+        top_parts: list[str] = []
+        for c in cands[:3]:
+            lbl = c.get("compact") or "PASS"
+            adp = c.get("search_adp")
+            adp_s = f"{adp:+.2f}" if isinstance(adp, (int, float)) else "?"
+            top_parts.append(f"{lbl}({adp_s})")
+        extra = f"nodes={nodes}" if nodes else f"sims={sims} w={worlds}"
+        return f"# {strat} {ms:.0f}ms {extra} | top: {' '.join(top_parts)}"
+
+    def _format_game_over(self, snap: _SessionSnapshot) -> str:
+        assert snap.winner is not None
+        scores = classic_terminal_score(
+            winner=snap.winner,
+            bomb_count=snap.bomb_count,
+            landlord_moves=snap.landlord_moves_count,
+            peasant_moves=snap.peasant_moves_count,
+            base_score=snap.base_score,
+            multipliers=snap.multipliers,
+            max_multiplier=snap.max_multiplier,
+        )
+        my_score = scores[snap.my_pos]
+        spring_tag = ""
+        if snap.winner == "landlord" and snap.peasant_moves_count == 0:
+            spring_tag = " SPRING"
+        elif snap.winner == "peasants" and snap.landlord_moves_count == 1:
+            spring_tag = " ANTI-SPRING"
+        return (
+            f"GAME OVER {snap.winner} win{spring_tag} "
+            f"(bombs={snap.bomb_count} my_score={my_score:+.0f})"
+        )
+
+    def _compute_and_apply_my_turn(
+        self,
+        snap: _SessionSnapshot,
+        budget_override: float | None = None,
+    ) -> list[str]:
+        result = self._run_ai_play(snap, budget_override=budget_override)
+        best = result["best_action"]
+        move = list(best["cards"]) if isinstance(best.get("cards"), list) and (
+            not best["cards"] or isinstance(best["cards"][0], int)
+        ) else parse_cards(best.get("compact", best.get("cards", [])))
+
+        self._apply_move_to_snap(snap, snap.my_pos, move)
+        snap.last_ai_result = result
+        lines = [format_play_line(move, self.card_format)]
+        if self.verbose:
+            lines.append(self._format_verbose_play(result))
+        if snap.game_over:
+            lines.append(self._format_game_over(snap))
+        return lines
+
+    # ------------------------------------------------------------------
+    # Command handlers
+    # ------------------------------------------------------------------
+    def _cmd_new(self, tokens: list[str]) -> list[str]:
+        # Syntax: new <pos> <hand> [bottom3] [--wait]
+        wait_only = False
+        args: list[str] = []
+        for tok in tokens:
+            if tok in ("--wait", "wait"):
+                wait_only = True
+            else:
+                args.append(tok)
+
+        if len(args) < 2 or len(args) > 3:
+            return ["ERR usage: new <landlord|down|up> <hand> [bottom3] [--wait]"]
+
+        pos = parse_position(args[0])
+        hand = parse_cards(args[1])
+        bottom3 = parse_cards(args[2]) if len(args) == 3 else []
+
+        expected_n = INITIAL_HAND_SIZES[pos]
+        if len(hand) != expected_n:
+            return [
+                f"ERR {SHORT_POS_NAME[pos]} hand must have {expected_n} cards, got {len(hand)}"
+            ]
+
+        # Validate deck consistency
+        hand_counts = collections.Counter(hand)
+        for c, cnt in hand_counts.items():
+            if cnt > FULL_DECK_COUNTS[c]:
+                return [f"ERR deck overflow for card {CARD_TO_STR[c]} in hand"]
+
+        if bottom3:
+            if len(bottom3) != 3:
+                return [f"ERR bottom3 must have 3 cards, got {len(bottom3)}"]
+            b_counts = collections.Counter(bottom3)
+            for c, cnt in b_counts.items():
+                if cnt > FULL_DECK_COUNTS[c]:
+                    return [f"ERR deck overflow for card {CARD_TO_STR[c]} in bottom3"]
+            if pos == "landlord":
+                for c, cnt in b_counts.items():
+                    if hand_counts[c] < cnt:
+                        return [
+                            f"ERR landlord hand must contain bottom3 card {CARD_TO_STR[c]}"
+                        ]
+            else:
+                for c, cnt in b_counts.items():
+                    if hand_counts[c] + cnt > FULL_DECK_COUNTS[c]:
+                        return [
+                            f"ERR hand + bottom3 exceeds deck count for {CARD_TO_STR[c]}"
+                        ]
+
+        snap = _SessionSnapshot(
+            my_pos=pos,
+            hand=hand,
+            three_landlord_cards=bottom3,
+            played_cards={p: [] for p in POSITIONS},
+            action_seq=[],
+            cards_left=dict(INITIAL_HAND_SIZES),
+            current_turn="landlord",
+            bomb_count=0,
+            base_score=1,
+            multipliers={p: 1 for p in POSITIONS},
+            max_multiplier=None,
+            landlord_moves_count=0,
+            peasant_moves_count=0,
+            game_over=False,
+            winner=None,
+            last_ai_result=None,
+        )
+
+        self._history.clear()
+        self._state = snap
+        self._active = True
+
+        if pos == "landlord" and not wait_only:
+            self._push_history()
+            return self._compute_and_apply_my_turn(snap)
+
+        waiting = " ".join(SHORT_POS_NAME[s] for s in self._seats_until_my_turn(snap))
+        if not waiting:
+            return [f"OK {SHORT_POS_NAME[pos]} ({len(hand)} cards) | ready (type 'go' or 'double')"]
+        return [f"OK {SHORT_POS_NAME[pos]} ({len(hand)} cards) | waiting: {waiting}"]
+
+    def _cmd_opponent_moves(self, tokens: list[str]) -> list[str]:
+        if not self.active or self._state is None:
+            return ["ERR no active game. Start with: new <landlord|down|up> <hand> [bottom3]"]
+        if self._state.game_over:
+            return [f"ERR game over ({self._state.winner} won). Start a new game with 'new' or 'undo'."]
+
+        if self._state.current_turn == self._state.my_pos:
+            return ["ERR it is already your turn. Type 'go' to play or 'me <cards>' to play manually."]
+
+        seats_needed = self._seats_until_my_turn(self._state)
+        if len(tokens) > len(seats_needed):
+            need_str = " ".join(SHORT_POS_NAME[s] for s in seats_needed)
+            return [
+                f"ERR expected at most {len(seats_needed)} move(s) ({need_str}), got {len(tokens)}"
+            ]
+
+        # Atomic transaction on a candidate copy so any error leaves state untouched.
+        candidate = copy.deepcopy(self._state)
+        for tok in tokens:
+            move = parse_move_token(tok)
+            self._apply_move_to_snap(candidate, candidate.current_turn, move)
+            if candidate.game_over:
+                self._push_history()
+                self._state = candidate
+                return [self._format_game_over(candidate)]
+
+        # Commit opponent moves (save pre-turn snapshot so `undo` reverts the entire round).
+        self._push_history()
+        self._state = candidate
+
+        if candidate.current_turn == candidate.my_pos:
+            return self._compute_and_apply_my_turn(candidate)
+
+        remaining = " ".join(SHORT_POS_NAME[s] for s in self._seats_until_my_turn(candidate))
+        return [f"WAIT {remaining}"]
+
+    def _cmd_go(self, tokens: list[str]) -> list[str]:
+        if not self.active or self._state is None:
+            return ["ERR no active game."]
+        if self._state.game_over:
+            return [f"ERR game over ({self._state.winner} won)."]
+        budget_override = float(tokens[0]) if tokens else None
+        if self._state.current_turn != self._state.my_pos:
+            waiting = " ".join(SHORT_POS_NAME[s] for s in self._seats_until_my_turn(self._state))
+            return [f"ERR not your turn (waiting for: {waiting}). Use 'rethink' to recompute last move."]
+        self._push_history()
+        return self._compute_and_apply_my_turn(self._state, budget_override=budget_override)
+
+    def _cmd_rethink(self, tokens: list[str]) -> list[str]:
+        if not self.active or self._state is None:
+            return ["ERR no active game."]
+        budget_override = float(tokens[0]) if tokens else None
+
+        # If it's currently our turn, just compute.
+        if self._state.current_turn == self._state.my_pos and not self._state.game_over:
+            self._push_history()
+            return self._compute_and_apply_my_turn(self._state, budget_override=budget_override)
+
+        # Otherwise rewind our last auto-applied move and re-search with new budget.
+        if not self._state.action_seq or self._state.action_seq[-1][0] != self._state.my_pos:
+            return ["ERR cannot rethink: last move was not yours (use 'undo' first)."]
+
+        rewound = self._rewind_last_action(copy.deepcopy(self._state))
+        self._push_history()
+        self._state = rewound
+        return self._compute_and_apply_my_turn(self._state, budget_override=budget_override)
+
+    def _rewind_last_action(self, snap: _SessionSnapshot) -> _SessionSnapshot:
+        """Undo a single action from `snap.action_seq`."""
+        pos, move = snap.action_seq.pop()
+        if move:
+            # Remove from end of played_cards[pos]
+            played = snap.played_cards[pos]
+            del played[len(played) - len(move) :]
+            if is_bomb_or_rocket(move):
+                snap.bomb_count = max(0, snap.bomb_count - 1)
+            if pos == "landlord":
+                snap.landlord_moves_count = max(0, snap.landlord_moves_count - 1)
+            else:
+                snap.peasant_moves_count = max(0, snap.peasant_moves_count - 1)
+            if pos == snap.my_pos:
+                snap.hand = sorted(snap.hand + move)
+                snap.cards_left[pos] = len(snap.hand)
+            else:
+                snap.cards_left[pos] += len(move)
+        snap.current_turn = pos
+        snap.game_over = False
+        snap.winner = None
+        return snap
+
+    def _cmd_me(self, tokens: list[str]) -> list[str]:
+        """Override our last auto-played move (or play manually when it is our turn)."""
+        if not self.active or self._state is None:
+            return ["ERR no active game."]
+        if not tokens:
+            return ["ERR usage: me <cards|pass>"]
+
+        move = parse_move_token(" ".join(tokens))
+        candidate = copy.deepcopy(self._state)
+
+        if candidate.current_turn == candidate.my_pos and not candidate.game_over:
+            pass
+        elif candidate.action_seq and candidate.action_seq[-1][0] == candidate.my_pos:
+            candidate = self._rewind_last_action(candidate)
+        else:
+            return ["ERR cannot override: not your turn and last action was not yours."]
+
+        self._apply_move_to_snap(candidate, candidate.my_pos, move)
+        self._push_history()
+        self._state = candidate
+        lines = [f"OK me {format_play_line(move, self.card_format)}"]
+        if candidate.game_over:
+            lines.append(self._format_game_over(candidate))
+        return lines
+
+    def _cmd_undo(self, tokens: list[str]) -> list[str]:
+        if not self.active or self._state is None:
+            return ["ERR no active game."]
+        steps = 1
+        if tokens:
+            try:
+                steps = int(tokens[0])
+            except ValueError:
+                return [f"ERR invalid undo count: {tokens[0]!r}"]
+            if steps < 1:
+                return ["ERR undo count must be >= 1"]
+
+        if not self._history:
+            return ["ERR nothing to undo"]
+
+        actual = min(steps, len(self._history))
+        for _ in range(actual):
+            self._state = self._history.pop()
+
+        assert self._state is not None
+        waiting = " ".join(SHORT_POS_NAME[s] for s in self._seats_until_my_turn(self._state))
+        turn_note = f"waiting: {waiting}" if waiting else "your turn (type 'go' or 'me <cards>')"
+        return [
+            f"OK undo {actual} | {turn_note} | "
+            f"L={self._state.cards_left['landlord']} "
+            f"D={self._state.cards_left['landlord_down']} "
+            f"U={self._state.cards_left['landlord_up']} | "
+            f"HAND({len(self._state.hand)}): {format_compact(self._state.hand)}"
+        ]
+
+    def _cmd_sync(self, tokens: list[str]) -> list[str]:
+        """Emergency state resync: sync <my_hand> [L=n] [D=n] [U=n] [last=<pos>:<cards>|lead]"""
+        if not self.active or self._state is None:
+            return ["ERR no active game."]
+        if not tokens:
+            return ["ERR usage: sync <my_hand> [L=n] [D=n] [U=n] [lead]"]
+
+        candidate = copy.deepcopy(self._state)
+        for tok in tokens:
+            low = tok.lower()
+            if low == "lead":
+                # Reset trick by recording two logical passes if needed so current turn leads freely.
+                candidate.action_seq.append((NEXT_POS[candidate.current_turn], []))
+                candidate.action_seq.append((NEXT_POS[NEXT_POS[candidate.current_turn]], []))
+            elif "=" in tok:
+                k, v = tok.split("=", 1)
+                pos = parse_position(k)
+                cnt = int(v)
+                if cnt < 0 or cnt > 20:
+                    return [f"ERR invalid card count {k}={v}"]
+                candidate.cards_left[pos] = cnt
+            else:
+                new_hand = parse_cards(tok)
+                # Ensure no card exceeds deck counts
+                hc = collections.Counter(new_hand)
+                for c, cnt in hc.items():
+                    if cnt > FULL_DECK_COUNTS[c]:
+                        return [f"ERR deck overflow for {CARD_TO_STR[c]}"]
+                candidate.hand = new_hand
+                candidate.cards_left[candidate.my_pos] = len(new_hand)
+
+        # Verify total remaining unseen cards is non-negative against played_cards;
+        # if deck overflows due to earlier misread, trim conflicting played_cards safely.
+        try:
+            compute_unseen_cards(candidate.hand, candidate.played_cards)
+        except ValueError:
+            # Drop only conflicting entries from opponent played_cards so engine remains usable.
+            hc = collections.Counter(candidate.hand)
+            for p in POSITIONS:
+                kept: list[int] = []
+                for c in candidate.played_cards[p]:
+                    if hc[c] + 1 <= FULL_DECK_COUNTS[c]:
+                        hc[c] += 1
+                        kept.append(c)
+                candidate.played_cards[p] = kept
+
+        candidate.game_over = any(candidate.cards_left[p] == 0 for p in POSITIONS)
+        if not candidate.game_over:
+            candidate.winner = None
+
+        self._push_history()
+        self._state = candidate
+        return [
+            f"OK sync | L={candidate.cards_left['landlord']} "
+            f"D={candidate.cards_left['landlord_down']} "
+            f"U={candidate.cards_left['landlord_up']} | "
+            f"HAND({len(candidate.hand)}): {format_compact(candidate.hand)}"
+        ]
+
+    def _cmd_status(self) -> list[str]:
+        if not self.active or self._state is None:
+            return [
+                f"NO ACTIVE GAME | budget={self.budget:g}s workers={self.workers} verbose={'on' if self.verbose else 'off'}"
+            ]
+        s = self._state
+        last_move, last_pos = _infer_last_move(s.action_seq, s.current_turn)
+        last_str = (
+            f"{SHORT_POS_NAME[last_pos]} {format_compact(last_move)}"
+            if last_pos and last_move
+            else "FREE LEAD"
+        )
+        waiting = " ".join(SHORT_POS_NAME[p] for p in self._seats_until_my_turn(s))
+        turn_str = f"GAME OVER ({s.winner})" if s.game_over else (
+            f"need: {waiting}" if waiting else "YOUR TURN"
+        )
+        unseen = compute_unseen_cards(s.hand, s.played_cards)
+        return [
+            f"POS: {SHORT_POS_NAME[s.my_pos]} | {turn_str} | BUDGET: {self.budget:g}s | BOMBS: {s.bomb_count}",
+            f"LEFT: L={s.cards_left['landlord']} D={s.cards_left['landlord_down']} U={s.cards_left['landlord_up']} "
+            f"| LAST: {last_str} | HAND({len(s.hand)}): {format_compact(s.hand)}",
+            f"UNSEEN({len(unseen)}): {format_compact(unseen)}",
+        ]
+
+    def _cmd_bid(self, tokens: list[str]) -> list[str]:
+        # Syntax: bid [classic|score] <hand17> [first|second|third] [hist_actions...]
+        if not tokens:
+            return ["ERR usage: bid [classic|score] <17-card-hand> [first|second|third] [history...]"]
+
+        idx = 0
+        rule_mode = "classic"
+        if tokens[idx].lower() in ("classic", "score"):
+            rule_mode = tokens[idx].lower()
+            idx += 1
+
+        if idx >= len(tokens):
+            return ["ERR missing 17-card hand for bid"]
+        hand17 = parse_cards(tokens[idx])
+        idx += 1
+        if len(hand17) != 17:
+            return [f"ERR bid hand must have 17 cards, got {len(hand17)}"]
+
+        seat = "first"
+        if idx < len(tokens) and tokens[idx].lower() in BID_SEAT_ALIASES:
+            seat = BID_SEAT_ALIASES[tokens[idx].lower()]
+            idx += 1
+
+        seat_order = ("first", "second", "third", "first")
+        bid_history: list[dict[str, Any]] = []
+        for i, h_tok in enumerate(tokens[idx:]):
+            if ":" in h_tok:
+                sp, act = h_tok.split(":", 1)
+                s_name = BID_SEAT_ALIASES.get(sp.lower(), sp.lower())
+            else:
+                s_name = seat_order[i % len(seat_order)]
+                act = h_tok
+            act_low = act.lower()
+            if act_low in PASS_TOKENS:
+                act_val: Any = 0 if rule_mode == "score" else "pass"
+            elif rule_mode == "score" and act_low in ("0", "1", "2", "3"):
+                act_val = int(act_low)
+            else:
+                act_val = act_low
+            bid_history.append({"position": s_name, "action": act_val})
+
+        result = self._run_ai_bid(hand17, seat, bid_history, rule_mode)
+        raw_act = str(result.get("best_action", "pass")).lower()
+        label = BID_ACTION_MAP.get(raw_act, raw_act.upper())
+        lines = [f"BID {label}"]
+        if self.verbose:
+            stats = result.get("stats", {}) or {}
+            lines.append(
+                f"# {result.get('strategy_used', '?')} {stats.get('elapsed_ms', 0):.0f}ms "
+                f"sl={result.get('sl_score', 0):+.3f} worlds={stats.get('worlds_evaluated', 0)}"
+            )
+        return lines
+
+    def _cmd_double(self, tokens: list[str]) -> list[str]:
+        # Syntax: double [<pos> <hand> [bottom3]]
+        if not tokens:
+            if not self.active or self._state is None:
+                return ["ERR usage: double [<landlord|down|up> <hand> [bottom3]]"]
+            state = self._build_game_state(self._state)
+        else:
+            if len(tokens) < 2 or len(tokens) > 3:
+                return ["ERR usage: double [<landlord|down|up> <hand> [bottom3]]"]
+            pos = parse_position(tokens[0])
+            hand = parse_cards(tokens[1])
+            bottom3 = parse_cards(tokens[2]) if len(tokens) == 3 else []
+            state = GameState.from_dict(
+                {
+                    "position": pos,
+                    "hand": hand,
+                    "three_landlord_cards": bottom3,
+                }
+            )
+
+        result = self._run_ai_double(state)
+        raw_act = str(result.get("best_action", "no_double")).lower()
+        label = DOUBLE_ACTION_MAP.get(raw_act, raw_act.upper())
+        lines = [f"DOUBLE {label}"]
+        if self.verbose:
+            stats = result.get("stats", {}) or {}
+            lines.append(
+                f"# {result.get('strategy_used', '?')} {stats.get('elapsed_ms', 0):.0f}ms "
+                f"worlds={stats.get('worlds_evaluated', 0)} mult={result.get('multiplier', 1)}x"
+            )
+        return lines
+
+    def _cmd_budget(self, tokens: list[str]) -> list[str]:
+        if not tokens:
+            return [f"BUDGET {self.budget:g}s"]
+        val = float(tokens[0])
+        if val < 0:
+            return ["ERR budget must be >= 0"]
+        self.budget = val
+        return [f"OK budget={self.budget:g}s"]
+
+    def _cmd_verbose(self, tokens: list[str]) -> list[str]:
+        if not tokens:
+            self.verbose = not self.verbose
+        else:
+            val = tokens[0].lower()
+            if val in ("on", "1", "true", "yes"):
+                self.verbose = True
+            elif val in ("off", "0", "false", "no"):
+                self.verbose = False
+            else:
+                return ["ERR usage: verbose [on|off]"]
+        return [f"OK verbose={'on' if self.verbose else 'off'}"]
+
+    def _cmd_reset(self) -> list[str]:
+        self._active = False
+        self._state = None
+        self._history.clear()
+        return ["OK reset"]
+
+    def _cmd_help(self) -> list[str]:
+        return [
+            "Commands:",
+            "  new <landlord|down|up> <hand> [bottom3] [--wait]  Start game (landlord auto-plays)",
+            "  <move1> <move2>                                   Enter other two players' moves in turn order",
+            "  <move1>                                           Enter one opponent move (e.g. landlord opening)",
+            "  me <cards|pass>                                   Override our last move (or play manually)",
+            "  go [budget] / rethink [budget]                    Play now / re-search last move with custom budget",
+            "  bid [classic|score] <hand17> [first|2nd|3rd] [h]  Recommend call/rob/pass or 0/1/2/3",
+            "  double [<pos> <hand> [bottom3]]                   Recommend NO / 2X / 4X doubling",
+            "  undo [n]                                          Revert last n turns",
+            "  sync <my_hand> [L=n] [D=n] [U=n] [lead]           Resync hand / remaining counts",
+            "  status | budget [sec] | verbose [on|off] | reset | quit",
+            "Pass aliases: pass, p, -, 0, 过, 不要",
+        ]
+
+    # ------------------------------------------------------------------
+    # Line dispatcher
+    # ------------------------------------------------------------------
+    def handle_line(self, raw_line: str) -> tuple[list[str], bool]:
+        """Process one input line. Returns ``(output_lines, should_exit)``."""
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            return [], False
+
+        tokens = line.split()
+        cmd = tokens[0].lower()
+        rest = tokens[1:]
+
+        try:
+            if cmd in ("quit", "exit", "q"):
+                return ["BYE"], True
+            if cmd in ("help", "?"):
+                return self._cmd_help(), False
+            if cmd == "new":
+                return self._cmd_new(rest), False
+            if cmd == "go":
+                return self._cmd_go(rest), False
+            if cmd == "rethink":
+                return self._cmd_rethink(rest), False
+            if cmd in ("me", "override"):
+                return self._cmd_me(rest), False
+            if cmd == "undo":
+                return self._cmd_undo(rest), False
+            if cmd == "sync":
+                return self._cmd_sync(rest), False
+            if cmd in ("status", "st"):
+                return self._cmd_status(), False
+            if cmd == "bid":
+                return self._cmd_bid(rest), False
+            if cmd == "double":
+                return self._cmd_double(rest), False
+            if cmd == "budget":
+                return self._cmd_budget(rest), False
+            if cmd == "verbose":
+                return self._cmd_verbose(rest), False
+            if cmd == "reset":
+                return self._cmd_reset(), False
+
+            # Default: treat the entire line as opponent move(s) in turn order.
+            return self._cmd_opponent_moves(tokens), False
+        except Exception as exc:
+            return [f"ERR {exc}"], False
+
+
+def run_interactive_repl(
+    session: InteractiveSession,
+    *,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    show_prompt: bool | None = None,
+    preload: bool = True,
+) -> int:
+    """Run the stateful interactive REPL loop."""
+    in_stream = sys.stdin if stdin is None else stdin
+    out_stream = sys.stdout if stdout is None else stdout
+
+    if show_prompt is None:
+        show_prompt = hasattr(in_stream, "isatty") and in_stream.isatty()
+
+    if preload:
+        session.registry.load_resnet()
+        session.registry.load_adp()
+        session.registry.load_bid_sl()
+
+    out_stream.write(
+        f"READY budget={session.budget:g}s workers={session.workers} "
+        f"(type 'help' for commands)\n"
+    )
+    out_stream.flush()
+
+    while True:
+        if show_prompt:
+            out_stream.write("> ")
+            out_stream.flush()
+        raw_line = in_stream.readline()
+        if not raw_line:
+            break
+        lines, should_exit = session.handle_line(raw_line)
+        for out_line in lines:
+            out_stream.write(out_line + "\n")
+        out_stream.flush()
+        if should_exit:
+            break
+
+    return 0

@@ -140,7 +140,43 @@ Each line returns:
 {"id": 1, "ok": true, "result": {"status": "pong"}}
 ```
 
-### 6. Local Self-Play (`selfplay`)
+### 6. Stateful Interactive Mode (`interactive`) — Vision/GUI Agents & Humans
+Maintains the full game state (hand, played cards, remaining counts, card counter, bombs, spring flags, undo stack) inside Python so each turn only takes the other two players' moves and prints a single crisp line (`PLAY <cards>` or `PASS`). Models are preloaded once at startup and the default search budget is **`1.0s`** (`0.5s`–`1.0s` recommended for fast turnaround):
+
+```bash
+./bin/doudizhu-ai interactive --budget 1.0
+```
+
+Example session:
+```text
+READY budget=1s workers=4 (type 'help' for commands)
+> new landlord 33445566778899TTJJ22 JJ2
+PLAY 33445566778899
+> pass pass
+PLAY TT
+> QQ pass
+PLAY 22
+> status
+POS: landlord | need: down up | BUDGET: 1s | BOMBS: 0
+LEFT: L=2 D=17 U=15 | LAST: landlord 22 | HAND(2): JJ
+UNSEEN(32): 33445566778899TTJJQQKKKKAAAA22XD
+> undo
+> me JJ
+> rethink 5.0
+> sync JJ D=17 U=15
+> reset
+```
+
+Useful commands inside `interactive`:
+- `new <landlord|down|up> <hand> [bottom3] [--wait]` — start a game (aliases: `l`/`d`/`u`; `landlord` auto-plays unless `--wait` is passed)
+- `<move1> <move2>` (or one move at a time) — record the other two players' moves in turn order (`pass`/`p`/`-`/`0`/`过`/`不要` for pass); invalid moves, missed passes, or deck overflows are atomically rejected without corrupting state
+- `me <cards|pass>` — override the engine's last auto-applied move (or play manually)
+- `rethink [budget]` / `go [budget]` — re-search the last move (or play now) with a custom time budget
+- `bid [classic|score] <hand17> [first|second|third] [hist...]` — one-line `BID CALL` / `BID ROB` / `BID PASS` / `BID 3`
+- `double [<pos> <hand> [bottom3]]` — one-line `DOUBLE NO` / `DOUBLE 2X` / `DOUBLE 4X`
+- `undo [n]`, `sync <my_hand> [L=n] [D=n] [U=n] [lead]`, `status`, `budget [sec]`, `verbose [on|off]`, `reset`, `quit`
+
+### 7. Local Self-Play (`selfplay`)
 ```bash
 ./bin/doudizhu-ai selfplay --games 10 --budget 0 --seed 42
 ```
